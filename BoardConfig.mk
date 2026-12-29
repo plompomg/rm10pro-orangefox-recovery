@@ -144,7 +144,7 @@ TW_INCLUDE_FASTBOOTD := true
 
 # TWRP Configuration
 TW_THEME := portrait_hdpi
-TW_FRAMERATE := 120
+TW_FRAMERATE := 60
 RECOVERY_SDCARD_ON_DATA := true
 TARGET_RECOVERY_QCOM_RTC_FIX := true
 TW_EXCLUDE_DEFAULT_USB_INIT := true
@@ -156,16 +156,15 @@ TW_USE_TOOLBOX := true
 TARGET_USES_MKE2FS := true
 TW_INCLUDE_FUSE_EXFAT := true
 TW_INCLUDE_FUSE_NTFS := true
-TW_INPUT_BLACKLIST := "hbtp_vm:goodix_fp:nubia_tgk_aw_sar0_ch0:nubia_tgk_aw_sar1_ch0:sun-mtp-snd-card Headset Jack:sun-mtp-snd-card Button Jack"
+TW_INPUT_BLACKLIST := "hbtp_vm\\x0agoodix_fp\\x0anubia_tgk_aw_sar0_ch0\\x0anubia_tgk_aw_sar1_ch0\\x0asun-mtp-snd-card Headset Jack\\x0asun-mtp-snd-card Button Jack"
 TW_BRIGHTNESS_PATH := "/sys/class/backlight/panel0-backlight/brightness"
 TW_MAX_BRIGHTNESS := 2047
 TW_DEFAULT_BRIGHTNESS := 250
 TW_EXTRA_LANGUAGES := true
 TW_EXCLUDE_APEX := true
 TW_HAS_EDL_MODE := false
-TW_SUPPORT_INPUT_AIDL_HAPTICS := true
-TW_SUPPORT_INPUT_AIDL_HAPTICS_FQNAME := "android.hardware.vibrator.IVibrator/vibratorfeature"
-TW_SUPPORT_INPUT_AIDL_HAPTICS_FIX_OFF := true
+TW_NO_HAPTICS := true
+TW_USE_LEGACY_BATTERY_SERVICES := true
 TW_USE_SERIALNO_PROPERTY_FOR_DEVICE_ID := true
 TW_SCREEN_BLANK_ON_BOOT := true
 TW_LOAD_VENDOR_MODULES := "drm_display_helper.ko msm_drm.ko panel_event_notifier.ko zte_tpd.ko smartpa_stat_dlkm.ko aw882xx_dlkm.ko aw9620x.ko"
@@ -174,27 +173,30 @@ TW_LOAD_PREBUILT_MODULES_AT_FIRST := true
 TW_CUSTOM_CPU_TEMP_PATH := "/sys/class/thermal/thermal_zone1/temp"
 TW_BACKUP_EXCLUSIONS := /data/fonts
 TW_HAS_USB_OTG := true
-TW_CUSTOM_BATTERY_PATH := "/sys/class/power_supply/zte_battery"
-TW_BATTERY_SYSFS_WAIT_SECONDS := 0
-TW_CUSTOM_BATTERY_CAPACITY := "/sys/class/power_supply/zte_battery/capacity"
+TW_CUSTOM_BATTERY_PATH := "/sys/class/power_supply/battery"
+TW_BATTERY_SYSFS_WAIT_SECONDS := 2
+TW_CUSTOM_BATTERY_CAPACITY := "/sys/class/power_supply/battery/capacity"
 
-# OrangeFox specific
-OF_MAINTAINER := YourName
-OF_DEVICE_NAME := NX789J
-FOX_TARGET_DEVICES := NX789J
-OF_SCREEN_H := 2772
-OF_STATUS_H := 100
-OF_STATUS_INDENT_LEFT := 48
-OF_STATUS_INDENT_RIGHT := 48
-OF_CLOCK_POS := 1
-OF_NO_MIUI_OTA_URL := 1
-OF_USE_MAGISKBOOT := 1
-OF_USE_MAGISKBOOT_FOR_ALL_PATCHES := 1
-OF_DONT_PATCH_ON_FRESH_INSTALLATION := 1
-OF_DISABLE_NAVBAR := 1
-OF_PATCH_AVB2 := 1
-OF_QUICK_BACKUP_LIST := /boot;/data;
+# Crypto & HAL runtime shared library dependencies
+TARGET_RECOVERY_DEVICE_MODULES += \
+    libgatekeeper \
+    libjsoncpp \
+    libxml2 \
 
+    android.hardware.keymaster@4.0 \
+    android.hardware.keymaster@4.1 \
+    android.hardware.boot-V1-ndk \
+    android.hardware.boot@1.1
+
+RECOVERY_LIBRARY_SOURCE_FILES += \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libgatekeeper.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libjsoncpp.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libxml2.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.keymaster@4.0.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.keymaster@4.1.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.boot-V1-ndk.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.boot@1.1.so
+ 
 # Crypto
 TW_INCLUDE_CRYPTO := true
 TW_INCLUDE_CRYPTO_FBE := true
@@ -212,6 +214,7 @@ BOOT_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
 OF_MAINTAINER := Gnorpy
 OF_DEVICE_NAME := NX789J
 FOX_TARGET_DEVICES := NX789J
+OF_AB_DEVICE_WITH_RECOVERY_PARTITION := 1
 OF_SCREEN_H := 2772
 OF_STATUS_H := 100
 OF_STATUS_INDENT_LEFT := 48
@@ -225,9 +228,5 @@ OF_DISABLE_NAVBAR := 1
 OF_PATCH_AVB2 := 1
 OF_QUICK_BACKUP_LIST := /boot;/data;
 
-#self added
-TW_NO_SCREEN_TIMEOUT := true
-TW_BATTERY_SYSFS_WAIT_SECONDS := 0
-TW_NO_BIND_SYSTEM_SERVICES := true
-TW_NO_BATT_PERCENT := true
+# Extras
 RECOVERY_BINARY_SOURCE_FILES += $(DEVICE_PATH)/prebuilt/vendor/bin/hw/android.hardware.health-service.qti

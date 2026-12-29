@@ -6,8 +6,11 @@ on:
       SYNC_BRANCH:
         description: OrangeFox branch to sync
         required: true
-        default: "14.1"
-        type: string
+        default: "16.0"
+        type: choice
+        options:
+          - "16.0"
+          - "14.1"
       BUILD_TYPE:
         description: Build type
         required: true
@@ -30,6 +33,7 @@ jobs:
   build:
     name: Build OrangeFox for NX789J
     runs-on: ubuntu-22.04
+    timeout-minutes: 360
     env:
       FOX_DIR: /home/runner/fox_${{ inputs.SYNC_BRANCH }}
       # Must live inside out/: the Android build sandbox makes everything else read-only
@@ -39,11 +43,34 @@ jobs:
         # explicit bash enables pipefail, so a failed make | tee fails the step
         shell: bash
     steps:
+      - name: check device tree
+        uses: Actions/checkout@v4
+        with:
+          path: device_tree
+
       - name: Free up disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache
+          docker image prune -af || true
           sudo apt-get clean
-          df -h /
+          df -h
+
+      - name: configure swap space
+        run: |
+          MNT_AVAIL_KB=$(df -Pk /mnt 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+          if [ "${MNT_AVAIL_KB:-0}" -ge 18874368 ]; then
+            SWAP_FILE="/mnt/swapfile"
+          else
+            SWAP_FILE="/swapfile"
+          fi
+          echo "Creating 16G swap at $SWAP_FILE"
+          sudo fallocate -l 16G "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count=16384 status=progress
+          sudo chmod 600 "$SWAP_FILE"
+          sudo mkswap "$SWAP_FILE"
+          sudo swapon "$SWAP_FILE"
+          sudo sysctl vm.swappiness=10
+          free -h
+          df -h
 
       - name: Install build dependencies
         run: |
@@ -74,12 +101,16 @@ jobs:
         run: |
           git clone https://gitlab.com/OrangeFox/sync.git ~/OrangeFox_sync
           cd ~/OrangeFox_sync
-          ./orangefox_sync.sh --branch ${{ inputs.SYNC_BRANCH }} --path "$FOX_DIR" -j$(nproc) --shallow-clone
+          if [ "${{ inputs.SYNC_BRANCH }}" = "16.0" ]; then
+            ./orangefox_sync.sh --branch 16.0 --path "$FOX_DIR"
+          else
+            ./orangefox_sync.sh --branch "${{ inputs.SYNC_BRANCH }}" --path "$FOX_DIR" -j$(nproc) --shallow-clone
+          fi
 
       - name: Place device tree
         run: |
-          mkdir -p "$FOX_DIR/device/nubia"
-          git clone --depth 1 https://github.com/plompomg/rm10pro-orangefox-recovery "$FOX_DIR/device/nubia/NX789J"
+          mkdir -p "$FOX_DIR/device/nubia/NX789J"
+          rsync -a --exclude='.git' "$GITHUB_WORKSPACE/device_tree/" "$FOX_DIR/device/nubia/NX789J/"
           # Windows download markers break the build (colon in filename), so remove any that got committed
           find "$FOX_DIR/device/nubia/NX789J" -name '*:Zone.Identifier' -print -delete
 
@@ -104,10 +135,27 @@ jobs:
       - name: Build OrangeFox
         run: |
           cd "$FOX_DIR"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export FOX_BUILD_DEVICE="NX789J"
+          export CARGO_BUILD_JOBS=2
+          export _JAVA_OPTIONS="-Xmx4g"
+          if [ "${{ inputs.SYNC_BRANCH }}" = "16.0" ]; then
+            RELEASE_CFG="bp2a"
+          else
+            RELEASE_CFG="ap2a"
+          fi
+          set +e
           source build/envsetup.sh
-          lunch orangefox_NX789J-ap2a-${{ inputs.BUILD_TYPE }}
-          make -j$(nproc) adbd recoveryimage 2>&1 | tee build.log
-
+          lunch "orangefox_NX789J-${RELEASE_CFG}-${{ inputs.BUILD_TYPE }}"
+          LUNCH_RC=$?
+          set -e
+          if [ "$LUNCH_RC" -ne 0 ]; then
+            echo "lunch failed with exit code $LUNCH_RC"
+            exit "$LUNCH_RC"
+          fi
+          free -h && df -h /
+          make -j2 adbd recoveryimage 2>&1 | tee build.log
+         
       # Save the cache even when the build fails, so the next run isn't starting cold.
       - name: Save ccache
         if: always()
@@ -175,6 +223,11 @@ jobs:
             - ✅ ADB
             - ✅ Decryption (FBE)
             - ✅ Flashing ZIPs
+            - fastboot works too
+
+            ### Nore info
+            the 8 second bug is known and in the works, in the meantime just on first boot turn vibrations fully off
+            for the rest please make a github issue if you have any issues :3
           files: ${{ env.IMG_PATH }}
           draft: false
           prerelease: ${{ inputs.BUILD_TYPE != 'userdebug' }}

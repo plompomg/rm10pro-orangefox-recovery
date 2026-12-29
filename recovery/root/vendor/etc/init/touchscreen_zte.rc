@@ -3,7 +3,24 @@ on post-fs-data
     chmod 666 /dev/thp
     chown system system /dev/input_agent
     chmod 666 /dev/input_agent
-    start ztethp
+    mkdir /data/vendor 0775 system system
+    mkdir /data/vendor/touchscreen 0775 system system
+    mkdir /data/vendor/touchscreen/fw 0775 system system
+    mkdir /data/vendor/touchscreen/tp_logs 0775 system system
+    chown system system /data/vendor/touchscreen
+    chmod 0775 /data/vendor/touchscreen
+    chown system system /data/vendor/touchscreen/fw
+    chmod 0775 /data/vendor/touchscreen/fw
+    chown system system /data/vendor/touchscreen/fw/goodix_config.cfg
+    chmod 0666 /data/vendor/touchscreen/fw/goodix_config.cfg
+    chown system system /data/vendor/touchscreen/fw/goodix_firmware.bin
+    chmod 0666 /data/vendor/touchscreen/fw/goodix_firmware.bin
+    chown system system /data/vendor/touchscreen/fw/thp_cfg_9916.bin
+    chmod 0666 /data/vendor/touchscreen/fw/thp_cfg_9916.bin
+    start ztehtp
+
+on property:orangefox.postinit.status=1
+    restart ztehtp
 
 service ztethp /vendor/bin/odm_tsc
     class core

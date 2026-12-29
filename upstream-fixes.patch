@@ -1,0 +1,784 @@
+diff --git a/.github/workflows/build-orangefox.yml b/.github/workflows/build-orangefox.yml
+index 47e1948..c49c9f3 100644
+--- a/.github/workflows/build-orangefox.yml
++++ b/.github/workflows/build-orangefox.yml
+@@ -6,8 +6,11 @@ on:
+       SYNC_BRANCH:
+         description: OrangeFox branch to sync
+         required: true
+-        default: "14.1"
+-        type: string
++        default: "16.0"
++        type: choice
++        options:
++          - "16.0"
++          - "14.1"
+       BUILD_TYPE:
+         description: Build type
+         required: true
+@@ -30,6 +33,7 @@ jobs:
+   build:
+     name: Build OrangeFox for NX789J
+     runs-on: ubuntu-22.04
++    timeout-minutes: 360
+     env:
+       FOX_DIR: /home/runner/fox_${{ inputs.SYNC_BRANCH }}
+       # Must live inside out/: the Android build sandbox makes everything else read-only
+@@ -39,11 +43,34 @@ jobs:
+         # explicit bash enables pipefail, so a failed make | tee fails the step
+         shell: bash
+     steps:
++      - name: Checkout device tree
++        uses: actions/checkout@v4
++        with:
++          path: device_tree
++
+       - name: Free up disk space
+         run: |
+-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
++          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache
++          docker image prune -af || true
+           sudo apt-get clean
+-          df -h /
++          df -h
++
++      - name: Configure swap space
++        run: |
++          MNT_AVAIL_KB=$(df -Pk /mnt 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
++          if [ "${MNT_AVAIL_KB:-0}" -ge 18874368 ]; then
++            SWAP_FILE="/mnt/swapfile"
++          else
++            SWAP_FILE="/swapfile"
++          fi
++          echo "Creating 16G swap at $SWAP_FILE"
++          sudo fallocate -l 16G "$SWAP_FILE" || sudo dd if=/dev/zero of="$SWAP_FILE" bs=1M count=16384 status=progress
++          sudo chmod 600 "$SWAP_FILE"
++          sudo mkswap "$SWAP_FILE"
++          sudo swapon "$SWAP_FILE"
++          sudo sysctl vm.swappiness=10
++          free -h
++          df -h
+ 
+       - name: Install build dependencies
+         run: |
+@@ -74,12 +101,16 @@ jobs:
+         run: |
+           git clone https://gitlab.com/OrangeFox/sync.git ~/OrangeFox_sync
+           cd ~/OrangeFox_sync
+-          ./orangefox_sync.sh --branch ${{ inputs.SYNC_BRANCH }} --path "$FOX_DIR" -j$(nproc) --shallow-clone
++          if [ "${{ inputs.SYNC_BRANCH }}" = "16.0" ]; then
++            ./orangefox_sync.sh --branch 16.0 --path "$FOX_DIR"
++          else
++            ./orangefox_sync.sh --branch "${{ inputs.SYNC_BRANCH }}" --path "$FOX_DIR" -j$(nproc) --shallow-clone
++          fi
+ 
+       - name: Place device tree
+         run: |
+-          mkdir -p "$FOX_DIR/device/nubia"
+-          git clone --depth 1 https://github.com/plompomg/rm10pro-orangefox-recovery "$FOX_DIR/device/nubia/NX789J"
++          mkdir -p "$FOX_DIR/device/nubia/NX789J"
++          rsync -a --exclude='.git' "$GITHUB_WORKSPACE/device_tree/" "$FOX_DIR/device/nubia/NX789J/"
+           # Windows download markers break the build (colon in filename), so remove any that got committed
+           find "$FOX_DIR/device/nubia/NX789J" -name '*:Zone.Identifier' -print -delete
+ 
+@@ -104,9 +135,26 @@ jobs:
+       - name: Build OrangeFox
+         run: |
+           cd "$FOX_DIR"
++          export ALLOW_MISSING_DEPENDENCIES=true
++          export FOX_BUILD_DEVICE="NX789J"
++          export CARGO_BUILD_JOBS=2
++          export _JAVA_OPTIONS="-Xmx4g"
++          if [ "${{ inputs.SYNC_BRANCH }}" = "16.0" ]; then
++            RELEASE_CFG="bp2a"
++          else
++            RELEASE_CFG="ap2a"
++          fi
++          set +e
+           source build/envsetup.sh
+-          lunch orangefox_NX789J-ap2a-${{ inputs.BUILD_TYPE }}
+-          make -j$(nproc) adbd recoveryimage 2>&1 | tee build.log
++          lunch "orangefox_NX789J-${RELEASE_CFG}-${{ inputs.BUILD_TYPE }}"
++          LUNCH_RC=$?
++          set -e
++          if [ "$LUNCH_RC" -ne 0 ]; then
++            echo "lunch failed with exit code $LUNCH_RC"
++            exit "$LUNCH_RC"
++          fi
++          free -h && df -h /
++          make -j2 adbd recoveryimage 2>&1 | tee build.log
+ 
+       # Save the cache even when the build fails, so the next run isn't starting cold.
+       - name: Save ccache
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+deleted file mode 100644
+index 4945c5c..0000000
+--- a/.github/workflows/build.yml
++++ /dev/null
+@@ -1,186 +0,0 @@
+-name: Build OrangeFox Recovery
+-
+-on:
+-  workflow_dispatch:
+-    inputs:
+-      SYNC_BRANCH:
+-        description: OrangeFox branch to sync
+-        required: true
+-        default: "14.1"
+-        type: string
+-      BUILD_TYPE:
+-        description: Build type
+-        required: true
+-        default: eng
+-        type: choice
+-        options:
+-          - eng
+-          - userdebug
+-      RELEASE_BUILD:
+-        description: Create a GitHub release
+-        required: false
+-        default: false
+-        type: boolean
+-
+-jobs:
+-  build:
+-    name: Build OrangeFox for NX789J
+-    runs-on: ubuntu-22.04
+-    timeout-minutes: 360          # recovery builds can take a long time
+-
+-    steps:
+-      # ── 1. Free disk space ──────────────────────────────────────────────
+-      - name: Free up disk space
+-        run: |
+-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+-                      /usr/local/share/boost /usr/share/swift
+-          sudo apt-get clean
+-          df -h
+-
+-      # ── 2. Install dependencies (includes ccache) ───────────────────────
+-      - name: Install build dependencies
+-        run: |
+-          sudo apt-get update
+-          sudo apt-get install -y \
+-            git curl wget python3 python-is-python3 \
+-            bc bison build-essential ccache flex \
+-            g++-multilib gcc-multilib gnupg gperf \
+-            imagemagick lib32ncurses-dev lib32readline-dev \
+-            lib32z1-dev lz4 libncurses-dev libsdl1.2-dev \
+-            libssl-dev libwxgtk3.0-gtk3-dev libxml2-dev \
+-            libxml2-utils lzop pngcrush rsync schedtool \
+-            squashfs-tools xsltproc zip zlib1g-dev openjdk-11-jdk
+-
+-      # ── 3. Git identity ─────────────────────────────────────────────────
+-      - name: Set up git identity
+-        run: |
+-          git config --global user.name "GitHub Actions"
+-          git config --global user.email "actions@github.com"
+-
+-      # ── 4. Install repo tool ────────────────────────────────────────────
+-      - name: Install repo tool
+-        run: |
+-          mkdir -p \~/bin
+-          curl -s https://storage.googleapis.com/git-repo-downloads/repo > \~/bin/repo
+-          chmod a+x \~/bin/repo
+-          echo "$HOME/bin" >> $GITHUB_PATH
+-
+-      # ── 5. Setup ccache (FIXED) ─────────────────────────────────────────
+-      - name: Set up ccache
+-        run: |
+-          mkdir -p /home/runner/ccache
+-          echo "USE_CCACHE=1" >> $GITHUB_ENV
+-          echo "CCACHE_EXEC=$(which ccache)" >> $GITHUB_ENV
+-          echo "CCACHE_DIR=/home/runner/ccache" >> $GITHUB_ENV
+-          ccache -M 10G
+-          ccache -z          # reset stats for this run
+-          ccache -s
+-
+-      # ── 6. Cache ccache ─────────────────────────────────────────────────
+-      - name: Cache ccache
+-        uses: actions/cache@v4
+-        with:
+-          path: /home/runner/ccache
+-          key: ccache-orangefox-\( {{ inputs.SYNC_BRANCH }}- \){{ runner.os }}
+-          restore-keys: |
+-            ccache-orangefox-${{ inputs.SYNC_BRANCH }}-
+-            ccache-orangefox-
+-
+-      # ── 7. Sync OrangeFox source ────────────────────────────────────────
+-      - name: Sync OrangeFox source
+-        run: |
+-          git clone https://gitlab.com/OrangeFox/sync.git \~/OrangeFox_sync
+-          cd \~/OrangeFox_sync
+-          ./orangefox_sync.sh \
+-            --branch ${{ inputs.SYNC_BRANCH }} \
+-            --path \~/fox_${{ inputs.SYNC_BRANCH }} \
+-            --jobs $(nproc) \
+-            --shallow-clone
+-
+-      # ── 8. Place device tree ────────────────────────────────────────────
+-      - name: Place device tree
+-        run: |
+-          mkdir -p \~/fox_${{ inputs.SYNC_BRANCH }}/device/nubia
+-          git clone https://github.com/plompomg/rm10pro-orangefox-recovery \
+-            \~/fox_${{ inputs.SYNC_BRANCH }}/device/nubia/NX789J
+-
+-      # ── 9. Build ────────────────────────────────────────────────────────
+-      - name: Build OrangeFox
+-        run: |
+-          cd \~/fox_${{ inputs.SYNC_BRANCH }}
+-          source build/envsetup.sh
+-          lunch orangefox_NX789J-ap2a-${{ inputs.BUILD_TYPE }}
+-          make -j$(nproc) adbd recoveryimage 2>&1 | tee build.log
+-          echo "BUILD_EXIT=${PIPESTATUS[0]}" >> $GITHUB_ENV
+-
+-      # ── 10. Verify output ───────────────────────────────────────────────
+-      - name: Check build output
+-        run: |
+-          RECOVERY=\~/fox_${{ inputs.SYNC_BRANCH }}/out/target/product/NX789J/recovery.img
+-          if [ ! -f "$RECOVERY" ]; then
+-            echo "❌ Build failed – recovery.img not found"
+-            exit 1
+-          fi
+-          echo "✅ Build successful!"
+-          ls -lh "$RECOVERY"
+-
+-      # ── 11. Rename output ───────────────────────────────────────────────
+-      - name: Rename output
+-        run: |
+-          DATE=$(date +%Y%m%d)
+-          IMG_NAME="OrangeFox-\( {{ inputs.SYNC_BRANCH }}-NX789J- \){DATE}.img"
+-          cp \~/fox_${{ inputs.SYNC_BRANCH }}/out/target/product/NX789J/recovery.img \
+-             \~/${IMG_NAME}
+-          echo "IMG_PATH=\( HOME/ \){IMG_NAME}" >> $GITHUB_ENV
+-          echo "IMG_NAME=${IMG_NAME}" >> $GITHUB_ENV
+-
+-      # ── 12. Upload recovery image ───────────────────────────────────────
+-      - name: Upload recovery image as artifact
+-        uses: actions/upload-artifact@v4
+-        with:
+-          name: ${{ env.IMG_NAME }}
+-          path: ${{ env.IMG_PATH }}
+-          retention-days: 7
+-
+-      # ── 13. Upload build log (always) ───────────────────────────────────
+-      - name: Upload build log as artifact
+-        if: always()
+-        uses: actions/upload-artifact@v4
+-        with:
+-          name: build-log
+-          path: \~/fox_${{ inputs.SYNC_BRANCH }}/build.log
+-          retention-days: 7
+-
+-      # ── 14. Create GitHub Release (optional) ────────────────────────────
+-      - name: Create GitHub release
+-        if: ${{ inputs.RELEASE_BUILD == true }}
+-        uses: softprops/action-gh-release@v2
+-        with:
+-          tag_name: OFR-\( {{ inputs.SYNC_BRANCH }}- \){{ github.run_number }}
+-          name: OrangeFox ${{ inputs.SYNC_BRANCH }} — NX789J Build ${{ github.run_number }}
+-          body: |
+-            ## OrangeFox Recovery for Nubia RedMagic 10 Pro (NX789J)
+-
+-            **Branch:** ${{ inputs.SYNC_BRANCH }}
+-            **Build type:** ${{ inputs.BUILD_TYPE }}
+-            **Run:** ${{ github.run_number }}
+-
+-            ### Flashing Instructions
+-            ```bash
+-            adb push OrangeFox-*.img /sdcard/recovery.img
+-            adb shell dd if=/sdcard/recovery.img of=/dev/block/bootdevice/by-name/recovery_a
+-            adb shell dd if=/sdcard/recovery.img of=/dev/block/bootdevice/by-name/recovery_b
+-            adb reboot recovery
+-            ```
+-
+-            ### Status
+-            - ✅ OrangeFox UI
+-            - ✅ Touch
+-            - ✅ ADB
+-            - ✅ Decryption (FBE)
+-            - ✅ Flashing ZIPs
+-          files: ${{ env.IMG_PATH }}
+-          draft: false
+-          prerelease: ${{ inputs.BUILD_TYPE != 'userdebug' }}
+-        env:
+-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+\ No newline at end of file
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index d0ef3db..7820b0f 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -144,7 +144,7 @@ TW_INCLUDE_FASTBOOTD := true
+ 
+ # TWRP Configuration
+ TW_THEME := portrait_hdpi
+-TW_FRAMERATE := 120
++TW_FRAMERATE := 60
+ RECOVERY_SDCARD_ON_DATA := true
+ TARGET_RECOVERY_QCOM_RTC_FIX := true
+ TW_EXCLUDE_DEFAULT_USB_INIT := true
+@@ -156,16 +156,15 @@ TW_USE_TOOLBOX := true
+ TARGET_USES_MKE2FS := true
+ TW_INCLUDE_FUSE_EXFAT := true
+ TW_INCLUDE_FUSE_NTFS := true
+-TW_INPUT_BLACKLIST := "hbtp_vm:goodix_fp:nubia_tgk_aw_sar0_ch0:nubia_tgk_aw_sar1_ch0:sun-mtp-snd-card Headset Jack:sun-mtp-snd-card Button Jack"
++TW_INPUT_BLACKLIST := "hbtp_vm\\x0agoodix_fp\\x0anubia_tgk_aw_sar0_ch0\\x0anubia_tgk_aw_sar1_ch0\\x0asun-mtp-snd-card Headset Jack\\x0asun-mtp-snd-card Button Jack"
+ TW_BRIGHTNESS_PATH := "/sys/class/backlight/panel0-backlight/brightness"
+ TW_MAX_BRIGHTNESS := 2047
+ TW_DEFAULT_BRIGHTNESS := 250
+ TW_EXTRA_LANGUAGES := true
+ TW_EXCLUDE_APEX := true
+ TW_HAS_EDL_MODE := false
+-TW_SUPPORT_INPUT_AIDL_HAPTICS := true
+-TW_SUPPORT_INPUT_AIDL_HAPTICS_FQNAME := "android.hardware.vibrator.IVibrator/vibratorfeature"
+-TW_SUPPORT_INPUT_AIDL_HAPTICS_FIX_OFF := true
++TW_NO_HAPTICS := true
++TW_USE_LEGACY_BATTERY_SERVICES := true
+ TW_USE_SERIALNO_PROPERTY_FOR_DEVICE_ID := true
+ TW_SCREEN_BLANK_ON_BOOT := true
+ TW_LOAD_VENDOR_MODULES := "drm_display_helper.ko msm_drm.ko panel_event_notifier.ko zte_tpd.ko smartpa_stat_dlkm.ko aw882xx_dlkm.ko aw9620x.ko"
+@@ -174,26 +173,28 @@ TW_LOAD_PREBUILT_MODULES_AT_FIRST := true
+ TW_CUSTOM_CPU_TEMP_PATH := "/sys/class/thermal/thermal_zone1/temp"
+ TW_BACKUP_EXCLUSIONS := /data/fonts
+ TW_HAS_USB_OTG := true
+-TW_CUSTOM_BATTERY_PATH := "/sys/class/power_supply/zte_battery"
+-TW_BATTERY_SYSFS_WAIT_SECONDS := 0
+-TW_CUSTOM_BATTERY_CAPACITY := "/sys/class/power_supply/zte_battery/capacity"
+-
+-# OrangeFox specific
+-OF_MAINTAINER := YourName
+-OF_DEVICE_NAME := NX789J
+-FOX_TARGET_DEVICES := NX789J
+-OF_SCREEN_H := 2772
+-OF_STATUS_H := 100
+-OF_STATUS_INDENT_LEFT := 48
+-OF_STATUS_INDENT_RIGHT := 48
+-OF_CLOCK_POS := 1
+-OF_NO_MIUI_OTA_URL := 1
+-OF_USE_MAGISKBOOT := 1
+-OF_USE_MAGISKBOOT_FOR_ALL_PATCHES := 1
+-OF_DONT_PATCH_ON_FRESH_INSTALLATION := 1
+-OF_DISABLE_NAVBAR := 1
+-OF_PATCH_AVB2 := 1
+-OF_QUICK_BACKUP_LIST := /boot;/data;
++TW_CUSTOM_BATTERY_PATH := "/sys/class/power_supply/battery"
++TW_BATTERY_SYSFS_WAIT_SECONDS := 2
++TW_CUSTOM_BATTERY_CAPACITY := "/sys/class/power_supply/battery/capacity"
++
++# Crypto & HAL runtime shared library dependencies
++TARGET_RECOVERY_DEVICE_MODULES += \
++    libgatekeeper \
++    libjsoncpp \
++    libxml2 \
++    android.hardware.keymaster@4.0 \
++    android.hardware.keymaster@4.1 \
++    android.hardware.boot-V1-ndk \
++    android.hardware.boot@1.1
++
++RECOVERY_LIBRARY_SOURCE_FILES += \
++    $(TARGET_OUT_SHARED_LIBRARIES)/libgatekeeper.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/libjsoncpp.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/libxml2.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.keymaster@4.0.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.keymaster@4.1.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.boot-V1-ndk.so \
++    $(TARGET_OUT_SHARED_LIBRARIES)/android.hardware.boot@1.1.so
+ 
+ # Crypto
+ TW_INCLUDE_CRYPTO := true
+@@ -209,9 +210,10 @@ VENDOR_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
+ BOOT_SECURITY_PATCH := $(PLATFORM_SECURITY_PATCH)
+ 
+ # OrangeFox specific
+-OF_MAINTAINER := Gnorpy
++OF_MAINTAINER := HammadY2346
+ OF_DEVICE_NAME := NX789J
+ FOX_TARGET_DEVICES := NX789J
++OF_AB_DEVICE_WITH_RECOVERY_PARTITION := 1
+ OF_SCREEN_H := 2772
+ OF_STATUS_H := 100
+ OF_STATUS_INDENT_LEFT := 48
+@@ -225,9 +227,5 @@ OF_DISABLE_NAVBAR := 1
+ OF_PATCH_AVB2 := 1
+ OF_QUICK_BACKUP_LIST := /boot;/data;
+ 
+-#self added
+-TW_NO_SCREEN_TIMEOUT := true
+-TW_BATTERY_SYSFS_WAIT_SECONDS := 0
+-TW_NO_BIND_SYSTEM_SERVICES := true
+-TW_NO_BATT_PERCENT := true
++# Extras
+ RECOVERY_BINARY_SOURCE_FILES += $(DEVICE_PATH)/prebuilt/vendor/bin/hw/android.hardware.health-service.qti
+\ No newline at end of file
+diff --git a/device.mk b/device.mk
+index 05d8c2e..cf9c59a 100644
+--- a/device.mk
++++ b/device.mk
+@@ -40,6 +40,11 @@ PRODUCT_EXTRA_RECOVERY_KEYS += \
+ TWRP_REQUIRED_MODULES += \
+     prebuilt
+ 
++# Qualcomm FBE decryption (installs init.recovery.qcom_decrypt.rc + prepdecrypt.sh)
++PRODUCT_PACKAGES += \
++    qcom_decrypt \
++    qcom_decrypt_fbe
++
+ # Soong namespaces
+ PRODUCT_SOONG_NAMESPACES += \
+     $(DEVICE_PATH)
+@@ -50,21 +55,14 @@ PRODUCT_COPY_FILES += \
+     $(DEVICE_PATH)/recovery.fstab:$(TARGET_VENDOR_RAMDISK_OUT)/first_stage_ramdisk/fstab.sun \
+     $(DEVICE_PATH)/recovery/root/vendor/etc/vintf/manifest.xml:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/etc/vintf/manifest.xml \
+     $(DEVICE_PATH)/recovery/root/lib/modules/modules.blocklist:$(TARGET_COPY_OUT_RECOVERY)/root/lib/modules/modules.blocklist \
+-    $(DEVICE_PATH)/prebuilt/system/bin/keystore2:$(TARGET_COPY_OUT_RECOVERY)/root/system/bin/keystore2 \
+-    $(DEVICE_PATH)/prebuilt/system/lib64/libkeystore2_aaid.so:$(TARGET_COPY_OUT_RECOVERY)/root/system/lib64/libkeystore2_aaid.so \
+-    $(DEVICE_PATH)/prebuilt/system/lib64/libkeystore2_apc_compat.so:$(TARGET_COPY_OUT_RECOVERY)/root/system/lib64/libkeystore2_apc_compat.so \
+-    $(DEVICE_PATH)/prebuilt/system/lib64/libkeystore2_crypto.so:$(TARGET_COPY_OUT_RECOVERY)/root/system/lib64/libkeystore2_crypto.so \
+-    $(DEVICE_PATH)/prebuilt/system/lib64/libkm_compat_service.so:$(TARGET_COPY_OUT_RECOVERY)/root/system/lib64/libkm_compat_service.so \
+-    $(DEVICE_PATH)/prebuilt/system/lib64/libbinder_ndk.so:$(TARGET_COPY_OUT_RECOVERY)/root/system/lib64/libbinder_ndk.so \
+-    $(DEVICE_PATH)/prebuilt/system/etc/vintf/manifest.xml:$(TARGET_COPY_OUT_RECOVERY)/root/system/etc/vintf/manifest.xml \
+-	$(DEVICE_PATH)/prebuilt/vendor/bin/hw/android.hardware.health-service.qti:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/bin/hw/android.hardware.health-service.qti \
+-	$(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health-V1-ndk.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health-V1-ndk.so \
+-	$(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health-V3-ndk.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health-V3-ndk.so \
+-	$(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health@1.0.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health@1.0.so \
+-	$(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health@2.0.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health@2.0.so \
+-	$(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health@2.1.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health@2.1.so \
+-	$(DEVICE_PATH)/prebuilt/vendor/lib64/libsystem_health_mon2.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/libsystem_health_mon2.so \
+-	$(DEVICE_PATH)/prebuilt/vendor/lib64/vendor.qti.syshealthmon-V1-ndk.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/vendor.qti.syshealthmon-V1-ndk.so 
++    $(DEVICE_PATH)/prebuilt/vendor/bin/hw/android.hardware.health-service.qti:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/bin/hw/android.hardware.health-service.qti \
++    $(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health-V1-ndk.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health-V1-ndk.so \
++    $(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health-V3-ndk.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health-V3-ndk.so \
++    $(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health@1.0.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health@1.0.so \
++    $(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health@2.0.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health@2.0.so \
++    $(DEVICE_PATH)/prebuilt/vendor/lib64/android.hardware.health@2.1.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/android.hardware.health@2.1.so \
++    $(DEVICE_PATH)/prebuilt/vendor/lib64/libsystem_health_mon2.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/libsystem_health_mon2.so \
++    $(DEVICE_PATH)/prebuilt/vendor/lib64/vendor.qti.syshealthmon-V1-ndk.so:$(TARGET_COPY_OUT_RECOVERY)/root/vendor/lib64/vendor.qti.syshealthmon-V1-ndk.so
+ # Init scripts
+ PRODUCT_COPY_FILES += \
+     $(DEVICE_PATH)/recovery/root/init.recovery.qcom.rc:$(TARGET_COPY_OUT_RECOVERY)/root/init.recovery.qcom.rc \
+diff --git a/recovery.fstab b/recovery.fstab
+index a67232c..3f891e2 100644
+--- a/recovery.fstab
++++ b/recovery.fstab
+@@ -10,7 +10,7 @@ system                                                   /system       ext4
+ system_ext                                               /system_ext   ext4     ro,barrier=1,discard                                                                                                                       wait,slotselect,avb=vbmeta_system,logical,first_stage_mount
+ product                                                  /product      ext4     ro,barrier=1,discard                                                                                                                       wait,slotselect,avb=vbmeta_system,logical,first_stage_mount
+ vendor                                                   /vendor       ext4     ro,barrier=1,discard                                                                                                                       wait,slotselect,avb,logical,first_stage_mount
+-odm                                                      /odm          ext4     ro,barrier=1,discard                                                                                                                       wait,slotselect,avb,logical,first_stage_mount                                                                                                                    wait,slotselect,avb,logical,first_stage_mount
++odm                                                      /odm          ext4     ro,barrier=1,discard                                                                                                                       wait,slotselect,avb,logical,first_stage_mount
+ odm_dlkm                                                 /odm_dlkm     ext4     ro,barrier=1,discard                                                                                                                       wait,slotselect,avb,logical,first_stage_mount
+ 
+ # Physical Boot Partitions
+diff --git a/recovery/root/init.recovery.qcom.rc b/recovery/root/init.recovery.qcom.rc
+index 3c0f02b..66c8ca2 100644
+--- a/recovery/root/init.recovery.qcom.rc
++++ b/recovery/root/init.recovery.qcom.rc
+@@ -25,11 +25,10 @@
+ # ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #
+ 
++import /init.recovery.qcom_decrypt.rc
++
+ on init
+-    stop keystore2
+-    stop vendor.keymint-qti
+     start vendor.health-default
+-    stop hwservicemanager
+     start vendor.boot-qti
+     setprop prepdecrypt.setpatch true
+ 
+@@ -45,37 +44,44 @@ on fs
+     chown system drmrpc /dev/qseecom
+     chmod 0664 /dev/ion
+     chown system system /dev/ion
++    wait /dev/block/bootdevice/by-name/ssd 10
++    mkdir /persist 0775 shell system
+     mkdir /mnt/vendor 0775 shell system
+     mkdir /mnt/vendor/persist 0775 shell system
+-    mkdir /tmp/persist 0775 shell system
+-    mount none /tmp/persist /mnt/vendor/persist bind rec
++    wait /dev/block/bootdevice/by-name/persist 2
++    mount ext4 /dev/block/bootdevice/by-name/persist /persist noatime,nosuid,nodev,barrier=1
++    mount none /persist /mnt/vendor/persist bind rec
++    mkdir /firmware 0771 system system
++    mount vfat /dev/block/bootdevice/by-name/modem${ro.boot.slot_suffix} /firmware ro
++    symlink /firmware /vendor/firmware_mnt
+ 
+ on boot
+     setprop sys.usb.config adb
+ 
++on property:crypto.ready=1
++    mount ext4 /dev/block/bootdevice/by-name/persist /persist noatime,nosuid,nodev,barrier=1
++    mount none /persist /mnt/vendor/persist bind rec
++    wait /dev/block/bootdevice/by-name/ssd 10
++    start vendor.qseecomd
++    start vendor.ssgtzd
++
++on property:vendor.sys.listeners.registered=true
++    start vendor.keymint-qti
++    start vendor.gatekeeper_default
++
+ on property:twrp.modules.loaded=true
+-    # Mount firmware
+-    mkdir /firmware
+-    mount vfat /dev/block/bootdevice/by-name/modem${ro.boot.slot_suffix} /firmware ro
+-    # Load ADSP firmware for PMIC
+-    wait /sys/kernel/boot_adsp/ssr 0.5
+-    write /sys/kernel/boot_adsp/ssr 1
+-    wait /sys/class/power_supply/battery 0.5
++    # Boot ADSP remoteproc for PMIC battery/charging telemetry
++    start vendor.load_adsp
++    wait /sys/class/power_supply/battery 2
+     umount /vendor
+-    symlink /firmware /vendor/firmware_mnt
+-
+-on property:ro.crypto.state=encrypted && property:ro.boot.dynamic_partitions=true
+-    start odm.prepdecrypt
+ 
+-on property:twrp.variant.files_copied=1
+-    start odm.vibratorfeature-service
+-    start odm.touch_report
+-    start odm.weaver-service
+-    start odm.keymint-strongbox
+-    start odm.se_omapi
++service vendor.load_adsp /system/bin/sh /system/bin/load_adsp.sh
++    user root
++    group root
++    oneshot
++    disabled
++    seclabel u:r:recovery:s0
+ 
+-on property:servicemanager.ready=true
+-    setprop sys.boot_completed 1
+ on post-fs-data
+     start vendor.qti.vibrator
+ 
+diff --git a/recovery/root/system/bin/load_adsp.sh b/recovery/root/system/bin/load_adsp.sh
+new file mode 100755
+index 0000000..d5f99d6
+--- /dev/null
++++ b/recovery/root/system/bin/load_adsp.sh
+@@ -0,0 +1,17 @@
++#!/system/bin/sh
++# Boot ADSP remoteproc so PMIC Glink exposes /sys/class/power_supply/battery
++if [ -d /firmware/image ] && [ -d /vendor/firmware ]; then
++    cp /firmware/image/adsp* /vendor/firmware/ 2>/dev/null
++fi
++for rproc in /sys/class/remoteproc/remoteproc*; do
++    [ -f "$rproc/name" ] || continue
++    case "$(cat "$rproc/name" 2>/dev/null)" in
++        *adsp*)
++            state="$(cat "$rproc/state" 2>/dev/null)"
++            if [ "$state" != "running" ]; then
++                echo start > "$rproc/state" 2>/dev/null
++            fi
++            break
++            ;;
++    esac
++done
+diff --git a/recovery/root/vendor/etc/init/android.hardware.gatekeeper-service-qti.rc b/recovery/root/vendor/etc/init/android.hardware.gatekeeper-service-qti.rc
+index 8890565..ab38ea7 100644
+--- a/recovery/root/vendor/etc/init/android.hardware.gatekeeper-service-qti.rc
++++ b/recovery/root/vendor/etc/init/android.hardware.gatekeeper-service-qti.rc
+@@ -1,9 +1,7 @@
+-on init
+-    start vendor.gatekeeper_default
+-
+ service vendor.gatekeeper_default /vendor/bin/hw/android.hardware.gatekeeper-service-qti
+     class early_hal
+-    user root
+-    group root
++    user system
++    group system drmrpc
++    disabled
+     setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/odm/lib64:/system/lib64:/sbin
+     seclabel u:r:recovery:s0
+diff --git a/recovery/root/vendor/etc/init/android.hardware.security.keymint-service-qti.rc b/recovery/root/vendor/etc/init/android.hardware.security.keymint-service-qti.rc
+index 548032f..df43e82 100644
+--- a/recovery/root/vendor/etc/init/android.hardware.security.keymint-service-qti.rc
++++ b/recovery/root/vendor/etc/init/android.hardware.security.keymint-service-qti.rc
+@@ -1,9 +1,7 @@
+-on init
+-    start vendor.keymint-qti
+-
+ service vendor.keymint-qti /vendor/bin/hw/android.hardware.security.keymint-service-qti
+     class early_hal
+-    user root
+-    group root drmrpc
++    user system
++    group system drmrpc
++    disabled
+     setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/odm/lib64:/system/lib64:/sbin
+     seclabel u:r:recovery:s0
+diff --git a/recovery/root/vendor/etc/init/qseecomd.rc b/recovery/root/vendor/etc/init/qseecomd.rc
+index 880bd4f..73faebb 100644
+--- a/recovery/root/vendor/etc/init/qseecomd.rc
++++ b/recovery/root/vendor/etc/init/qseecomd.rc
+@@ -1,10 +1,8 @@
+-on init
+-    start vendor.qseecomd
+-
+ service vendor.qseecomd /vendor/bin/qseecomd
+     socket notify-topology stream 660 system drmrpc
+     class core
+     user root
+     group root drmrpc
++    disabled
+     setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib64/hw:/odm/lib64:/system/lib64:/sbin
+     seclabel u:r:recovery:s0
+diff --git a/recovery/root/vendor/etc/init/ssgtzd.rc b/recovery/root/vendor/etc/init/ssgtzd.rc
+index 736e936..f0ca66a 100644
+--- a/recovery/root/vendor/etc/init/ssgtzd.rc
++++ b/recovery/root/vendor/etc/init/ssgtzd.rc
+@@ -7,15 +7,11 @@
+ on post-fs-data
+     mkdir /data/vendor/qwes 0755 system system
+ 
+-# Start daemon on early-init
+-on early-boot
+-    start vendor.ssgtzd
+-
+ # Used 'disabled' flag, so daemon won't be started until explicit start
+ service vendor.ssgtzd /vendor/bin/ssgtzd
+     class late_start
+-    user system
+-    group system oem_2912 wakelock
++    user root
++    group root drmrpc wakelock
+     capabilities WAKE_ALARM BLOCK_SUSPEND
+     disabled
+     socket ssgtzd stream 0660 system oem_2912
+diff --git a/recovery/root/vendor/etc/init/touchscreen_zte.rc b/recovery/root/vendor/etc/init/touchscreen_zte.rc
+index 05db636..ab75a08 100644
+--- a/recovery/root/vendor/etc/init/touchscreen_zte.rc
++++ b/recovery/root/vendor/etc/init/touchscreen_zte.rc
+@@ -3,8 +3,25 @@ on post-fs-data
+     chmod 666 /dev/thp
+     chown system system /dev/input_agent
+     chmod 666 /dev/input_agent
++    mkdir /data/vendor 0775 system system
++    mkdir /data/vendor/touchscreen 0775 system system
++    mkdir /data/vendor/touchscreen/fw 0775 system system
++    mkdir /data/vendor/touchscreen/tp_logs 0775 system system
++    chown system system /data/vendor/touchscreen
++    chmod 0775 /data/vendor/touchscreen
++    chown system system /data/vendor/touchscreen/fw
++    chmod 0775 /data/vendor/touchscreen/fw
++    chown system system /data/vendor/touchscreen/fw/goodix_config.cfg
++    chmod 0666 /data/vendor/touchscreen/fw/goodix_config.cfg
++    chown system system /data/vendor/touchscreen/fw/goodix_firmware.bin
++    chmod 0666 /data/vendor/touchscreen/fw/goodix_firmware.bin
++    chown system system /data/vendor/touchscreen/fw/thp_cfg_9916.bin
++    chmod 0666 /data/vendor/touchscreen/fw/thp_cfg_9916.bin
+     start ztethp
+ 
++on property:orangefox.postinit.status=1
++    restart ztethp
++
+ service ztethp /vendor/bin/odm_tsc
+     class core
+     user system
+diff --git a/recovery/root/vendor/etc/vintf/manifest.xml b/recovery/root/vendor/etc/vintf/manifest.xml
+index 33c2912..1af7d9e 100644
+--- a/recovery/root/vendor/etc/vintf/manifest.xml
++++ b/recovery/root/vendor/etc/vintf/manifest.xml
+@@ -2,10 +2,21 @@
+ <manifest version="2.0" type="device" target-level="8">
+     <hal format="aidl">
+         <name>android.hardware.security.keymint</name>
++        <version>3</version>
+         <fqname>IKeyMintDevice/default</fqname>
++        <fqname>IRemotelyProvisionedComponent/default</fqname>
++    </hal>
++    <hal format="aidl">
++        <name>android.hardware.security.secureclock</name>
++        <fqname>ISecureClock/default</fqname>
++    </hal>
++    <hal format="aidl">
++        <name>android.hardware.security.sharedsecret</name>
++        <fqname>ISharedSecret/default</fqname>
+     </hal>
+     <hal format="aidl">
+         <name>android.hardware.gatekeeper</name>
++        <version>1</version>
+         <fqname>IGatekeeper/default</fqname>
+     </hal>
+     <hal format="aidl">
+diff --git a/recovery/root/vendor/etc/vintf/manifest/android.hardware.health-service.qti.xml b/recovery/root/vendor/etc/vintf/manifest/android.hardware.health-service.qti.xml
+index 6c3cfdf..6c7e096 100644
+--- a/recovery/root/vendor/etc/vintf/manifest/android.hardware.health-service.qti.xml
++++ b/recovery/root/vendor/etc/vintf/manifest/android.hardware.health-service.qti.xml
+@@ -2,7 +2,7 @@
+     Input:
+         vendor/qcom/opensource/healthd-ext/aidl/android.hardware.health-service.qti.xml
+ -->
+-<manifest version="8.0" type="device">
++<manifest version="1.0" type="device">
+     <hal format="aidl">
+         <name>android.hardware.health</name>
+         <version>3</version>
+diff --git a/recovery/root/vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml b/recovery/root/vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml
+deleted file mode 100644
+index b29e494..0000000
+--- a/recovery/root/vendor/etc/vintf/manifest/android.hardware.security.keymint-service-qti.xml
++++ /dev/null
+@@ -1,24 +0,0 @@
+-<!--
+-    Input:
+-        vendor/qcom/proprietary/securemsm/keymaster_utils/android.hardware.security.keymint-service-qti.xml
+--->
+-<manifest version="8.0" type="device">
+-    <hal format="aidl">
+-        <name>android.hardware.security.keymint</name>
+-        <version>3</version>
+-        <fqname>IKeyMintDevice/default</fqname>
+-    </hal>
+-    <hal format="aidl">
+-        <name>android.hardware.security.keymint</name>
+-        <version>3</version>
+-        <fqname>IRemotelyProvisionedComponent/default</fqname>
+-    </hal>
+-    <hal format="aidl">
+-        <name>android.hardware.security.secureclock</name>
+-        <fqname>ISecureClock/default</fqname>
+-    </hal>
+-    <hal format="aidl">
+-        <name>android.hardware.security.sharedsecret</name>
+-        <fqname>ISharedSecret/default</fqname>
+-    </hal>
+-</manifest>
+diff --git a/recovery/root/vendor/etc/vintf/manifest/boot-service.qti.xml b/recovery/root/vendor/etc/vintf/manifest/boot-service.qti.xml
+index 18e5355..8de5a80 100644
+--- a/recovery/root/vendor/etc/vintf/manifest/boot-service.qti.xml
++++ b/recovery/root/vendor/etc/vintf/manifest/boot-service.qti.xml
+@@ -2,7 +2,7 @@
+     Input:
+         hardware/qcom/bootctrl/aidl/boot-service.qti.xml
+ -->
+-<manifest version="8.0" type="device">
++<manifest version="1.0" type="device">
+     <hal format="aidl">
+         <name>android.hardware.boot</name>
+         <fqname>IBootControl/default</fqname>
+diff --git a/system.prop b/system.prop
+index f4662c8..3ab658e 100644
+--- a/system.prop
++++ b/system.prop
+@@ -2,9 +2,15 @@
+ ro.adb.secure=0
+ ro.boot.dynamic_partitions=true
+ 
+-# Gatekeeper
+-# vendor.gatekeeper.disable_spu=true
+-# vendor.gatekeeper.is_security_level_spu=0
++# Gatekeeper (use TEE fallback in recovery where spdaemon is absent)
++vendor.gatekeeper.disable_spu=true
++vendor.gatekeeper.is_security_level_spu=0
++
++# Crypto
++ro.crypto.allow_encrypt_override=true
++ro.crypto.dm_default_key.options_format.version=2
++ro.crypto.volume.filenames_mode=aes-256-cts
++ro.crypto.volume.metadata.method=dm-default-key
+ 
+ # Battery Property
+ ro.charger.enable_suspend=1
