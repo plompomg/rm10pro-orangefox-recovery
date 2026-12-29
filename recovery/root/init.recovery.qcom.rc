@@ -63,6 +63,7 @@ on property:twrp.modules.loaded=true
     wait /sys/class/power_supply/battery 0.5
     umount /vendor
     symlink /firmware /vendor/firmware_mnt
+    start odm.vibratorfeature-service
 
 on property:ro.crypto.state=encrypted && property:ro.boot.dynamic_partitions=true
     start odm.prepdecrypt
@@ -91,3 +92,4 @@ on post-fs
     write /sys/kernel/fan/fan_enable 1
     write /sys/kernel/fan/fan_speed_level 1
     write /sys/class/leds/aw22xxx_led/trigger battery-charging-or-full
+    setprop twrp.variant.files_copied 1
