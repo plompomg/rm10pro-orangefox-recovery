@@ -182,7 +182,6 @@ TARGET_RECOVERY_DEVICE_MODULES += \
     libgatekeeper \
     libjsoncpp \
     libxml2 \
-
     android.hardware.keymaster@4.0 \
     android.hardware.keymaster@4.1 \
     android.hardware.boot-V1-ndk \
